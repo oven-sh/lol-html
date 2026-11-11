@@ -16,6 +16,7 @@ pub(crate) use self::tag_scanner::TagHintSink;
 use self::tag_scanner::TagScanner;
 pub use self::tree_builder_simulator::ParsingAmbiguityError;
 use self::tree_builder_simulator::{TreeBuilderFeedback, TreeBuilderSimulator};
+use crate::memory::SharedMemoryLimiter;
 use crate::rewriter::RewritingError;
 use cfg_if::cfg_if;
 
@@ -57,11 +58,16 @@ pub struct Parser<S> {
 impl<S: ParserOutputSink> Parser<S> {
     #[must_use]
     #[inline(never)]
-    pub fn new(output_sink: S, initial_directive: ParserDirective, strict: bool) -> Self {
+    pub fn new(
+        output_sink: S,
+        initial_directive: ParserDirective,
+        strict: bool,
+        memory_limiter: SharedMemoryLimiter,
+    ) -> Self {
         let context = ParserContext {
             output_sink,
             previously_consumed_byte_count: 0,
-            tree_builder_simulator: TreeBuilderSimulator::new(strict),
+            tree_builder_simulator: TreeBuilderSimulator::new(strict, memory_limiter),
         };
 
         Self {
