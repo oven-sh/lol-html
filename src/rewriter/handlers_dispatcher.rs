@@ -51,8 +51,14 @@ struct HandlerVecItem<H> {
     user_count: u32,
 }
 
+#[cfg(not(test))]
+type Items<H> = Vec<HandlerVecItem<H>>;
+/// Counts the items it hands out, so that a test can tell a pop from a scan.
+#[cfg(test)]
+type Items<H> = tests::CountingVec<HandlerVecItem<H>>;
+
 struct HandlerVec<H> {
-    items: Vec<HandlerVecItem<H>>,
+    items: Items<H>,
     /// Sum of the items' `user_count`s.
     user_count: u32,
 }
@@ -60,7 +66,7 @@ struct HandlerVec<H> {
 impl<H> Default for HandlerVec<H> {
     fn default() -> Self {
         Self {
-            items: Vec::default(),
+            items: Items::default(),
             user_count: 0,
         }
     }
@@ -646,6 +652,107 @@ fn locator_size() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::ops::{Deref, Index, IndexMut, RangeFrom};
+
+    thread_local! {
+        static ITEMS_HANDED_OUT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn count_item() {
+        ITEMS_HANDED_OUT.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The `Vec` of a `HandlerVec` in tests. It counts every item that an index, `get_mut`, `pop`
+    /// or `iter` hands out. A slice of it is not counted: only the tests take one.
+    pub(super) struct CountingVec<T>(Vec<T>);
+
+    impl<T> Default for CountingVec<T> {
+        fn default() -> Self {
+            Self(Vec::new())
+        }
+    }
+
+    impl<T> CountingVec<T> {
+        pub fn push(&mut self, item: T) {
+            self.0.push(item);
+        }
+
+        pub fn pop(&mut self) -> Option<T> {
+            count_item();
+            self.0.pop()
+        }
+
+        pub fn get_mut(&mut self, idx: usize) -> Option<&mut T> {
+            count_item();
+            self.0.get_mut(idx)
+        }
+
+        pub fn iter(&self) -> CountingIter<'_, T> {
+            CountingIter(self.0.iter())
+        }
+    }
+
+    pub(super) struct CountingIter<'a, T>(std::slice::Iter<'a, T>);
+
+    impl<'a, T> Iterator for CountingIter<'a, T> {
+        type Item = &'a T;
+
+        fn next(&mut self) -> Option<&'a T> {
+            self.0.next().inspect(|_| count_item())
+        }
+
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            self.0.size_hint()
+        }
+    }
+
+    impl<T> DoubleEndedIterator for CountingIter<'_, T> {
+        fn next_back(&mut self) -> Option<Self::Item> {
+            self.0.next_back().inspect(|_| count_item())
+        }
+    }
+
+    impl<T> ExactSizeIterator for CountingIter<'_, T> {}
+
+    impl<T> Deref for CountingVec<T> {
+        type Target = [T];
+
+        fn deref(&self) -> &[T] {
+            &self.0
+        }
+    }
+
+    impl<T> Index<usize> for CountingVec<T> {
+        type Output = T;
+
+        fn index(&self, idx: usize) -> &T {
+            count_item();
+            &self.0[idx]
+        }
+    }
+
+    impl<T> IndexMut<usize> for CountingVec<T> {
+        fn index_mut(&mut self, idx: usize) -> &mut T {
+            count_item();
+            &mut self.0[idx]
+        }
+    }
+
+    impl<T> Index<RangeFrom<usize>> for CountingVec<T> {
+        type Output = [T];
+
+        fn index(&self, range: RangeFrom<usize>) -> &[T] {
+            &self.0[range]
+        }
+    }
+
+    /// The items that `f` makes the `HandlerVec` hand out.
+    fn items_handed_out(f: impl FnOnce()) -> usize {
+        let before = ITEMS_HANDED_OUT.with(Cell::get);
+        f();
+        ITEMS_HANDED_OUT.with(Cell::get) - before
+    }
 
     fn locator(idx: usize) -> Locator {
         Locator::new(u32::try_from(idx + 1).unwrap()).unwrap()
@@ -733,6 +840,65 @@ mod tests {
             v.inc_user_count(locator(0));
             assert_eq!(remove_tail(&mut v), [0]);
         }
+    }
+
+    #[test]
+    fn remove_tail_does_not_visit_pending_items() {
+        // Every end tag calls this with the handlers of all open elements pending in front.
+        const PENDING: usize = 1000;
+        let mut v = handler_vec(&[0; PENDING]);
+
+        // Nothing is due: an end tag that is dispatched for another reason.
+        let visits = items_handed_out(|| {
+            v.do_for_each_active_and_remove_tail(|_| Ok(())).unwrap();
+        });
+        assert_eq!(visits, 0);
+
+        // One inner element opens and closes at a time.
+        for inner in 0..PENDING {
+            v.push(PENDING + inner, false);
+            v.inc_user_count(locator(PENDING));
+            let mut called = Vec::new();
+            let visits = items_handed_out(|| {
+                v.do_for_each_active_and_remove_tail(|h| {
+                    called.push(h);
+                    Ok(())
+                })
+                .unwrap();
+            });
+            assert_eq!(called, [PENDING + inner]);
+            assert!(visits <= 2, "{visits} items visited for one due handler");
+        }
+        assert_eq!(v.items.len(), PENDING);
+    }
+
+    #[test]
+    fn remove_tail_does_not_visit_the_tail_again_on_resume() {
+        // One end tag closes DUE elements and every handler suspends: one call for each handler.
+        const PENDING: usize = 1000;
+        const DUE: usize = 1000;
+        let mut counts = vec![0; PENDING];
+        counts.resize(PENDING + DUE, 1);
+        let mut v = handler_vec(&counts);
+
+        let mut called = Vec::new();
+        let visits = items_handed_out(|| {
+            for _ in 0..DUE {
+                let res = v.do_for_each_active_and_remove_tail(|h| {
+                    called.push(h);
+                    Err("suspend".into())
+                });
+                assert!(res.is_err());
+            }
+            v.do_for_each_active_and_remove_tail(|_| unreachable!())
+                .unwrap();
+        });
+        assert!(called.iter().copied().eq((PENDING..PENDING + DUE).rev()));
+        assert!(
+            visits <= 2 * DUE,
+            "{visits} items visited for {DUE} handlers"
+        );
+        assert_eq!(v.items.len(), PENDING);
     }
 
     #[test]
