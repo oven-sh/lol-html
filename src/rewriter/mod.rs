@@ -2294,6 +2294,112 @@ mod tests {
             assert_eq!(n, 1);
         }
 
+        /// Numbers the elements in document order and gives each one an
+        /// end-tag handler that records its number, writes `<!--number-->`
+        /// before the end tag and then returns `then(number)`.
+        fn numbered_end_tag_handlers(
+            order: &Rc<RefCell<Vec<usize>>>,
+            then: fn(usize) -> HandlerResult,
+        ) -> Settings<'static, 'static> {
+            let order = Rc::clone(order);
+            let next = Cell::new(0);
+            Settings {
+                element_content_handlers: vec![element!("*", move |el: &mut Element<'_, '_>| {
+                    let id = next.replace(next.get() + 1);
+                    let order = Rc::clone(&order);
+                    el.end_tag_handlers().unwrap().push(Box::new(move |end| {
+                        order.borrow_mut().push(id);
+                        end.before(&format!("<!--{id}-->"), ContentType::Html);
+                        then(id)
+                    }));
+                    Ok(())
+                })],
+                ..Settings::new()
+            }
+        }
+
+        // `</div>` closes <b>, <span> and <div>, innermost first.
+        // <section> and <p> stay open: their handlers are pending, must not
+        // run on `</div>`, and must still be found when their own end tags come.
+        const NESTED: &str = "<section><p><div><span><b>x</div>y</p>z</section>";
+        const NESTED_OUT: &str = "<section><p><div><span><b>x<!--4--><!--3--><!--2--></div>y<!--1--></p>z<!--0--></section>";
+
+        #[test]
+        fn end_tag_handlers_queued_behind_a_suspension_still_run() {
+            // The first handler of `</div>` suspends. The two that have not
+            // run yet must survive until the resume.
+            let order = Rc::new(RefCell::new(Vec::new()));
+            let (out, n) = drive(
+                &[NESTED],
+                numbered_end_tag_handlers(&order, |id| if id == 4 { SUSPEND() } else { Ok(()) }),
+                |_| {},
+            );
+            assert_eq!(*order.borrow(), [4, 3, 2, 1, 0]);
+            assert_eq!(out, NESTED_OUT);
+            assert_eq!(n, 1);
+        }
+
+        #[test]
+        fn every_end_tag_handler_of_one_end_tag_suspends() {
+            // One resume per handler, and no handler runs twice.
+            let order = Rc::new(RefCell::new(Vec::new()));
+            let (out, n) = drive(
+                &[NESTED],
+                numbered_end_tag_handlers(&order, |_| SUSPEND()),
+                |_| {},
+            );
+            assert_eq!(*order.borrow(), [4, 3, 2, 1, 0]);
+            assert_eq!(out, NESTED_OUT);
+            assert_eq!(n, 5);
+        }
+
+        #[test]
+        fn end_tag_mutations_queued_behind_a_suspension_still_apply() {
+            // `append()`, `after()` and `remove()` make an end-tag handler of
+            // their own. It is queued like the ones a user pushes.
+            let suspend_on_b = || {
+                element!("b", |el: &mut Element<'_, '_>| {
+                    el.end_tag_handlers().unwrap().push(Box::new(|_| SUSPEND()));
+                    Ok(())
+                })
+            };
+
+            let (out, n) = drive(
+                &["<div><b>x</div>y"],
+                Settings {
+                    element_content_handlers: vec![
+                        suspend_on_b(),
+                        element!("div", |el| {
+                            el.append("[div]", ContentType::Text);
+                            el.after("[after]", ContentType::Text);
+                            Ok(())
+                        }),
+                    ],
+                    ..Settings::new()
+                },
+                |_| {},
+            );
+            assert_eq!(out, "<div><b>x[div]</div>[after]y");
+            assert_eq!(n, 1);
+
+            let (out, n) = drive(
+                &["a<div><b>x</div>y"],
+                Settings {
+                    element_content_handlers: vec![
+                        suspend_on_b(),
+                        element!("div", |el| {
+                            el.remove();
+                            Ok(())
+                        }),
+                    ],
+                    ..Settings::new()
+                },
+                |_| {},
+            );
+            assert_eq!(out, "ay");
+            assert_eq!(n, 1);
+        }
+
         #[test]
         fn text_suspension() {
             // Suspends on every text chunk, including the empty
