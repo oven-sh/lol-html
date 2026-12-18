@@ -2711,5 +2711,215 @@ mod tests {
             assert_eq!(out, "hello<!-- unterminated");
             assert_eq!(n, 1);
         }
+
+        // The tree builder simulator holds the namespace stack, the CDATA
+        // permission and a record for each HTML element inside an SVG or
+        // MathML integration point. Its feedback for a tag must apply once.
+        // A text or comment handler that suspends in the flush before a tag
+        // makes the lexer lex that tag again, and an element or end tag
+        // handler can suspend on the tag itself.
+        #[test]
+        fn namespace_tracking_across_suspension() {
+            const HTML: &str = "http://www.w3.org/1999/xhtml";
+            const SVG: &str = "http://www.w3.org/2000/svg";
+            const MATHML: &str = "http://www.w3.org/1998/Math/MathML";
+
+            #[derive(Clone, Copy, Debug, PartialEq)]
+            enum Also {
+                Nothing,
+                ElementText,
+                DocumentText,
+                DocumentComments,
+            }
+
+            // A start tag with its namespace, or an end tag that ran its handler.
+            type Events = Vec<(String, &'static str)>;
+
+            fn run(input: &str, chunk_size: usize, also: Also, suspend: bool) -> (Events, String) {
+                let events = Rc::new(RefCell::new(Events::new()));
+                let calls = Rc::new(Cell::new(0));
+                let (in_element, in_end_tag) = (Rc::clone(&events), Rc::clone(&events));
+                let (element_calls, other_calls) = (Rc::clone(&calls), Rc::clone(&calls));
+                let finish = move |calls: &Cell<usize>| {
+                    calls.set(calls.get() + 1);
+                    if suspend { SUSPEND() } else { Ok(()) }
+                };
+                let mut settings = Settings {
+                    element_content_handlers: vec![element!("*", move |el: &mut Element<
+                        '_,
+                        '_,
+                    >| {
+                        in_element
+                            .borrow_mut()
+                            .push((el.tag_name(), el.namespace_uri()));
+
+                        if let Some(handlers) = el.end_tag_handlers() {
+                            let (events, calls) =
+                                (Rc::clone(&in_end_tag), Rc::clone(&element_calls));
+
+                            handlers.push(Box::new(move |end: &mut EndTag<'_>| {
+                                events.borrow_mut().push((format!("/{}", end.name()), ""));
+                                finish(&calls)
+                            }));
+                        }
+                        finish(&element_calls)
+                    })],
+                    ..Settings::new()
+                };
+
+                match also {
+                    Also::Nothing => {}
+                    Also::ElementText => settings
+                        .element_content_handlers
+                        .push(text!("*", move |_| finish(&other_calls))),
+                    Also::DocumentText => settings
+                        .document_content_handlers
+                        .push(doc_text!(move |_| finish(&other_calls))),
+                    Also::DocumentComments => settings
+                        .document_content_handlers
+                        .push(doc_comments!(move |_| finish(&other_calls))),
+                }
+
+                let chunks: Vec<&str> = input
+                    .as_bytes()
+                    .chunks(chunk_size)
+                    .map(|chunk| std::str::from_utf8(chunk).unwrap())
+                    .collect();
+                let (out, suspensions) = drive(&chunks, settings, |_| {});
+
+                assert_eq!(
+                    suspensions,
+                    if suspend { calls.get() } else { 0 },
+                    "each handler call suspends once: {input}"
+                );
+
+                (events.take(), out)
+            }
+
+            let mut suspended_runs_with_other_handlers = 0;
+
+            for (input, expected) in [
+                (
+                    r#"<svg/><script>var s = "<a href='x'>";</script>"#,
+                    vec![("svg", SVG), ("script", HTML)],
+                ),
+                (
+                    "<svg><svg/><g></g><svg></svg><g></g></svg><style><a></style>",
+                    vec![
+                        ("svg", SVG),
+                        ("svg", SVG),
+                        ("g", SVG),
+                        ("svg", SVG),
+                        ("g", SVG),
+                        ("style", HTML),
+                    ],
+                ),
+                (
+                    r#"<svg><svg><div><script>var s = "<a href='x'>";</script></div><p></p>"#,
+                    vec![
+                        ("svg", SVG),
+                        ("svg", SVG),
+                        ("div", HTML),
+                        ("script", HTML),
+                        ("p", HTML),
+                    ],
+                ),
+                (
+                    concat!(
+                        "<svg><desc><div><desc></desc></div><title>t</title>",
+                        r#"<script>var s = "<a href='x'>";</script></desc><g></g></svg><p></p>"#,
+                    ),
+                    vec![
+                        ("svg", SVG),
+                        ("desc", SVG),
+                        ("div", HTML),
+                        ("desc", HTML),
+                        ("title", HTML),
+                        ("script", HTML),
+                        ("g", SVG),
+                        ("p", HTML),
+                    ],
+                ),
+                (
+                    "<math><mi><span></span><b><i></i></b></mi><mrow></mrow></math><p></p>",
+                    vec![
+                        ("math", MATHML),
+                        ("mi", MATHML),
+                        ("span", HTML),
+                        ("b", HTML),
+                        ("i", HTML),
+                        ("mrow", MATHML),
+                        ("p", HTML),
+                    ],
+                ),
+                (
+                    "<p></p><svg onload=x><title>t</title><foreignObject></foreignObject></svg>",
+                    vec![
+                        ("p", HTML),
+                        ("svg", SVG),
+                        ("title", SVG),
+                        ("foreignobject", SVG),
+                    ],
+                ),
+                // `<![CDATA[` starts a section in SVG and a comment that ends at `>` in HTML.
+                (
+                    concat!(
+                        "<svg><![CDATA[><a>]]><g><!--c--><![CDATA[><a>]]></g></svg>",
+                        "<![CDATA[><b></b>]]><!--c--><p></p>"
+                    ),
+                    vec![("svg", SVG), ("g", SVG), ("b", HTML), ("p", HTML)],
+                ),
+            ] {
+                let expected: Events = expected
+                    .into_iter()
+                    .map(|(name, namespace)| (name.to_owned(), namespace))
+                    .collect();
+
+                // Text before one tag only: a second application of the
+                // feedback for that tag has no second application for its
+                // counterpart to hide it.
+                let with_text_before_one_tag = input
+                    .match_indices('<')
+                    .map(|(position, _)| format!("{}x{}", &input[..position], &input[position..]));
+
+                for input in std::iter::once(input.to_owned()).chain(with_text_before_one_tag) {
+                    let (reference, _) = run(&input, input.len(), Also::Nothing, false);
+                    let start_tags: Events = reference
+                        .iter()
+                        .filter(|(name, _)| !name.starts_with('/'))
+                        .cloned()
+                        .collect();
+
+                    assert_eq!(start_tags, expected, "{input}");
+
+                    for also in [
+                        Also::Nothing,
+                        Also::ElementText,
+                        Also::DocumentText,
+                        Also::DocumentComments,
+                    ] {
+                        for chunk_size in [1, 2, 3, 7, input.len()] {
+                            for suspend in [false, true] {
+                                let (events, out) = run(&input, chunk_size, also, suspend);
+
+                                assert_eq!(
+                                    events, reference,
+                                    "{input}: {also:?}, chunk_size={chunk_size}, suspend={suspend}"
+                                );
+                                assert_eq!(
+                                    out, input,
+                                    "{input}: {also:?}, chunk_size={chunk_size}, suspend={suspend}"
+                                );
+                                if suspend && also != Also::Nothing {
+                                    suspended_runs_with_other_handlers += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            assert!(suspended_runs_with_other_handlers > 0);
+        }
     }
 }
