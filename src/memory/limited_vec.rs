@@ -63,6 +63,13 @@ impl<T> LimitedVec<T> {
         self.vec.last_mut()
     }
 
+    // Upstream has this since 13d5fa7, where the lexer's attribute buffer uses it. This branch
+    // does not have that commit, so only a unit test of the integration points calls it.
+    #[cfg(test)]
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        self.vec.as_mut_slice()
+    }
+
     /// Creates a draining iterator that removes the specified range in the
     /// vector and yields the removed items.
     pub fn drain<R>(&mut self, range: R) -> Drain<'_, T>
