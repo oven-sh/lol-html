@@ -109,9 +109,9 @@ fn is_html_ancestor(tag_name: LocalNameHash) -> bool {
         tag_name,
         [
             Area, Base, Basefont, Bgsound, Br, Col, Embed, Hr, Img, Input, Keygen, Link, Meta,
-            Param, Source, Track, Wbr, Head, Body
+            Param, Source, Track, Wbr, Head, Body, Html
         ]
-    ) && tag_name != LocalNameHash::from("html")
+    )
 }
 
 // TODO limit ns stack

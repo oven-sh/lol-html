@@ -31,87 +31,36 @@ struct IntegrationPointState {
 }
 
 fn is_scope_boundary(tag_name: LocalNameHash) -> bool {
-    tag_is_one_of!(tag_name, [Table, Template])
-        || ["applet", "caption", "td", "th", "marquee", "object"]
-            .iter()
-            .any(|name| tag_name == LocalNameHash::from(*name))
+    tag_is_one_of!(
+        tag_name,
+        [Applet, Caption, Marquee, Object, Table, Td, Template, Th]
+    )
 }
 
 fn is_special(tag_name: LocalNameHash) -> bool {
     tag_is_one_of!(
         tag_name,
         [
-            Area, Base, Basefont, Bgsound, Blockquote, Body, Br, Center, Col, Dd, Div, Dl, Dt,
-            Embed, Frameset, H1, H2, H3, H4, H5, H6, Head, Hr, Iframe, Img, Input, Keygen, Li,
-            Link, Listing, Menu, Meta, Noembed, Noframes, Noscript, Ol, P, Param, Plaintext, Pre,
-            Script, Select, Source, Style, Table, Template, Textarea, Title, Track, Ul, Wbr, Xmp
+            Address, Applet, Area, Article, Aside, Base, Basefont, Bgsound, Blockquote, Body, Br,
+            Button, Caption, Center, Col, Colgroup, Dd, Details, Dir, Div, Dl, Dt, Embed, Fieldset,
+            Figcaption, Figure, Footer, Form, Frame, Frameset, H1, H2, H3, H4, H5, H6, Head,
+            Header, Hgroup, Hr, Html, Iframe, Img, Input, Keygen, Li, Link, Listing, Main, Marquee,
+            Menu, Meta, Nav, Noembed, Noframes, Noscript, Object, Ol, P, Param, Plaintext, Pre,
+            Script, Search, Section, Select, Source, Style, Summary, Table, Tbody, Td, Template,
+            Textarea, Tfoot, Th, Thead, Title, Tr, Track, Ul, Wbr, Xmp
         ]
-    ) || [
-        "address",
-        "applet",
-        "article",
-        "aside",
-        "button",
-        "caption",
-        "colgroup",
-        "details",
-        "dir",
-        "fieldset",
-        "figcaption",
-        "figure",
-        "footer",
-        "form",
-        "frame",
-        "header",
-        "hgroup",
-        "html",
-        "main",
-        "marquee",
-        "nav",
-        "object",
-        "search",
-        "section",
-        "summary",
-        "tbody",
-        "td",
-        "tfoot",
-        "th",
-        "thead",
-        "tr",
-    ]
-    .iter()
-    .any(|name| tag_name == LocalNameHash::from(*name))
+    )
 }
 
 fn closes_special_descendants(tag_name: LocalNameHash) -> bool {
     tag_is_one_of!(
         tag_name,
         [
-            Blockquote, Center, Dd, Div, Dl, Dt, H1, H2, H3, H4, H5, H6, Li, Listing, Menu, Ol, P,
-            Pre, Ul
+            Address, Article, Aside, Blockquote, Button, Center, Dd, Details, Dialog, Dir, Div, Dl,
+            Dt, Fieldset, Figcaption, Figure, Footer, H1, H2, H3, H4, H5, H6, Header, Hgroup, Li,
+            Listing, Main, Menu, Nav, Ol, P, Pre, Search, Section, Summary, Ul
         ]
-    ) || [
-        "address",
-        "article",
-        "aside",
-        "button",
-        "details",
-        "dialog",
-        "dir",
-        "fieldset",
-        "figcaption",
-        "figure",
-        "footer",
-        "header",
-        "hgroup",
-        "main",
-        "nav",
-        "search",
-        "section",
-        "summary",
-    ]
-    .iter()
-    .any(|name| tag_name == LocalNameHash::from(*name))
+    )
 }
 
 fn hash_name(hasher: &RandomState, tag_name: LocalNameHash, name: &[u8]) -> u64 {
