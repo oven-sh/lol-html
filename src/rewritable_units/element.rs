@@ -1083,6 +1083,23 @@ mod tests {
     }
 
     #[test]
+    fn foreign_root_after_scanned_tag() {
+        // `<svg>` and `<math>` also reach the lexer through tree builder feedback, not through a
+        // hint: the simulator reads the self-closing flag of the root. So a stale
+        // `got_flags_from_hint` from the `<p>` before them would skip their selector matching too.
+        let out = rewrite_element(
+            b"<p>a</p><svg onload=x></svg><p>b</p><math></math><p>c</p><svg/>",
+            UTF_8,
+            "svg,math",
+            |el| el.set_attribute("hit", "").unwrap(),
+        );
+        assert_eq!(
+            out,
+            r#"<p>a</p><svg onload=x hit=""></svg><p>b</p><math hit=""></math><p>c</p><svg hit="" />"#
+        );
+    }
+
+    #[test]
     fn foreignobject() {
         let out = rewrite_element(
             br#"<svg><annotation-xml><foreignobject><style><!--</style><p id="--><img>">"#,
