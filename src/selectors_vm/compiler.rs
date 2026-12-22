@@ -10,7 +10,7 @@ use encoding_rs::Encoding;
 use selectors::attr::{AttrSelectorOperator, ParsedCaseSensitivity};
 use std::fmt::Debug;
 use std::hash::Hash;
-use std::iter;
+use std::{iter, mem, vec};
 
 type BytesOwned = Box<[u8]>;
 
@@ -190,6 +190,59 @@ impl Compilable for Expr<OnAttributesExpr> {
     }
 }
 
+/// What `Compiler::compile_nodes` comes back to after the nodes below a node.
+enum Pending<P>
+where
+    P: Hash + Eq,
+{
+    /// The rest of a set of siblings, and the address of the first of them.
+    Siblings(vec::IntoIter<AstNode<P>>, usize),
+    /// The descendants of the node at this address, if it also has children.
+    /// They get their addresses after everything below the children.
+    Descendants(Vec<AstNode<P>>, usize),
+}
+
+/// The first few entries are inline, so that an ordinary set of selectors
+/// allocates nothing.
+struct PendingStack<P>
+where
+    P: Hash + Eq,
+{
+    inline: [Option<Pending<P>>; 8],
+    len: usize,
+    rest: Vec<Pending<P>>,
+}
+
+impl<P> PendingStack<P>
+where
+    P: Hash + Eq,
+{
+    fn new() -> Self {
+        Self {
+            inline: [const { None }; 8],
+            len: 0,
+            rest: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, pending: Pending<P>) {
+        match self.inline.get_mut(self.len) {
+            Some(slot) => *slot = Some(pending),
+            None => self.rest.push(pending),
+        }
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> Option<Pending<P>> {
+        self.len = self.len.checked_sub(1)?;
+
+        match self.inline.get_mut(self.len) {
+            Some(slot) => slot.take(),
+            None => self.rest.pop(),
+        }
+    }
+}
+
 pub(crate) struct Compiler<P>
 where
     P: PartialEq + Eq + Copy + Debug + Hash,
@@ -260,18 +313,18 @@ where
     }
 
     #[inline]
-    fn compile_descendants(
-        &mut self,
-        nodes: Vec<AstNode<P>>,
-        enable_nth_of_type: &mut bool,
-    ) -> Option<AddressRange> {
+    fn reserve_descendants(&mut self, nodes: &[AstNode<P>]) -> Option<AddressRange> {
         if nodes.is_empty() {
             None
         } else {
-            Some(self.compile_nodes(nodes, enable_nth_of_type))
+            Some(self.reserve(nodes))
         }
     }
 
+    /// Gives out addresses in the order of a recursive descent: for each node
+    /// its children, everything below them, then its descendants. What it
+    /// comes back to is in `pending` and not on the native stack, because a
+    /// selector such as `a b c ...` is a tree one node deep per combinator.
     fn compile_nodes(
         &mut self,
         nodes: Vec<AstNode<P>>,
@@ -280,16 +333,85 @@ where
         // NOTE: we need sibling nodes to be in a contiguous region, so
         // we can reference them by range instead of vector of addresses.
         let addr_range = self.reserve(&nodes);
+        let mut nodes = nodes.into_iter();
+        let mut position = addr_range.start;
+        // Made on the first push: a set of selectors without combinators and
+        // a single chain never need it.
+        let mut pending: Option<PendingStack<P>> = None;
 
-        for (node, position) in nodes.into_iter().zip(addr_range.clone()) {
-            let branch = ExecutionBranch {
-                matched_payload: node.payload,
-                jumps: self.compile_descendants(node.children, enable_nth_of_type),
-                hereditary_jumps: self.compile_descendants(node.descendants, enable_nth_of_type),
+        loop {
+            // Compile the siblings up to the first one that has nodes below it.
+            let below = loop {
+                let Some(node) = nodes.next() else {
+                    break None;
+                };
+                let AstNode {
+                    predicate,
+                    children,
+                    descendants,
+                    payload,
+                } = node;
+                let jumps = self.reserve_descendants(&children);
+                let hereditary_jumps = match jumps {
+                    Some(_) => None,
+                    None => self.reserve_descendants(&descendants),
+                };
+                let branch = ExecutionBranch {
+                    matched_payload: payload,
+                    jumps: jumps.clone(),
+                    hereditary_jumps: hereditary_jumps.clone(),
+                };
+
+                self.instructions[position] =
+                    Some(self.compile_predicate(&predicate, branch, enable_nth_of_type));
+                position += 1;
+
+                match (jumps, hereditary_jumps) {
+                    (Some(range), _) => break Some((children, range.start, descendants)),
+                    // No children: `children` is the empty set of deferred descendants.
+                    (None, Some(range)) => break Some((descendants, range.start, children)),
+                    (None, None) => {}
+                }
             };
 
-            self.instructions[position] =
-                Some(self.compile_predicate(&node.predicate, branch, enable_nth_of_type));
+            match below {
+                Some((below, start, descendants)) => {
+                    let rest = mem::replace(&mut nodes, below.into_iter());
+
+                    // A finished set is not kept, so a chain of any length
+                    // never grows the stack.
+                    if !rest.as_slice().is_empty() {
+                        pending
+                            .get_or_insert_with(PendingStack::new)
+                            .push(Pending::Siblings(rest, position));
+                    }
+
+                    if !descendants.is_empty() {
+                        pending
+                            .get_or_insert_with(PendingStack::new)
+                            .push(Pending::Descendants(descendants, position - 1));
+                    }
+
+                    position = start;
+                }
+                None => match pending.as_mut().and_then(PendingStack::pop) {
+                    Some(Pending::Siblings(rest, next)) => {
+                        nodes = rest;
+                        position = next;
+                    }
+                    Some(Pending::Descendants(descendants, parent)) => {
+                        let range = self.reserve(&descendants);
+
+                        if let Some(instruction) = &mut self.instructions[parent] {
+                            instruction.associated_branch.hereditary_jumps = Some(range.clone());
+                        }
+
+                        nodes = descendants.into_iter();
+                        position = range.start;
+                    }
+                    None => break,
+                },
+            }
         }
 
         addr_range
@@ -1054,6 +1176,156 @@ mod tests {
                     assert_eq!(jumps.len(), 0);
                     assert_eq!(hereditary_jumps.len(), 0);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn deep_combinator_chain() {
+        // Native stack usage must not grow with the combinator count.
+        const DEPTH: usize = 100_000;
+
+        for (combinator, is_hereditary) in [(" ", true), (" > ", false)] {
+            let selector = vec!["p"; DEPTH].join(combinator);
+            let program = test_compile(&[&selector], UTF_8, 1);
+
+            assert_eq!(program.instructions.len(), DEPTH);
+
+            for (addr, instruction) in program.instructions.iter().enumerate() {
+                let branch = &instruction.associated_branch;
+                let next = (addr + 1 < DEPTH).then(|| addr + 1..addr + 2);
+                let expected = if is_hereditary {
+                    (None, next)
+                } else {
+                    (next, None)
+                };
+
+                assert_eq!(
+                    (branch.jumps.clone(), branch.hereditary_jumps.clone()),
+                    expected
+                );
+                assert_eq!(branch.matched_payload.is_empty(), addr + 1 < DEPTH);
+            }
+        }
+    }
+
+    #[test]
+    fn addresses_in_recursive_descent_order() {
+        // For each node: its children, everything below them, then its descendants.
+        fn layout(
+            selectors: &[&str],
+            roots: usize,
+        ) -> Vec<(Option<AddressRange>, Option<AddressRange>, Vec<usize>)> {
+            test_compile(selectors, UTF_8, roots)
+                .instructions
+                .iter()
+                .map(|instruction| {
+                    let branch = &instruction.associated_branch;
+
+                    (
+                        branch.jumps.clone(),
+                        branch.hereditary_jumps.clone(),
+                        branch.matched_payload.iter().copied().collect(),
+                    )
+                })
+                .collect()
+        }
+
+        // The descendants of the only root are the first thing to come back to.
+        assert_eq!(
+            layout(&["a > b", "a c"], 1),
+            [
+                (Some(1..2), Some(2..3), vec![]), // a
+                (None, None, vec![0]),            // a > b
+                (None, None, vec![1]),            // a c
+            ]
+        );
+
+        assert_eq!(
+            layout(
+                &[
+                    "a > b",
+                    "a c",
+                    "a > d > e",
+                    "a > d f",
+                    "g h",
+                    "g h > i",
+                    "j",
+                    "k > l",
+                ],
+                4
+            ),
+            [
+                (Some(4..6), Some(8..9), vec![]), // a
+                (None, Some(9..10), vec![]),      // g
+                (None, None, vec![6]),            // j
+                (Some(11..12), None, vec![]),     // k
+                (None, None, vec![0]),            // a > b
+                (Some(6..7), Some(7..8), vec![]), // a > d
+                (None, None, vec![2]),            // a > d > e
+                (None, None, vec![3]),            // a > d f
+                (None, None, vec![1]),            // a c
+                (Some(10..11), None, vec![4]),    // g h
+                (None, None, vec![5]),            // g h > i
+                (None, None, vec![7]),            // k > l
+            ]
+        );
+    }
+
+    #[test]
+    fn deep_tree_with_siblings_at_every_level() {
+        // Each level is a leaf, a node with children (the next level) and one
+        // descendant, and a leaf. The compiler comes back to every level
+        // twice, so it has far more to come back to than it keeps inline.
+        const DEPTH: usize = 20_000;
+
+        fn node(payload: Option<usize>) -> AstNode<usize> {
+            AstNode {
+                predicate: Predicate {
+                    on_tag_name_exprs: vec![Expr {
+                        simple_expr: OnTagNameExpr::ExplicitAny,
+                        negation: false,
+                    }],
+                    ..Default::default()
+                },
+                children: vec![],
+                descendants: vec![],
+                payload: payload.into_iter().collect(),
+            }
+        }
+
+        let mut level_nodes = vec![];
+
+        for level in (0..DEPTH).rev() {
+            let mut parent = node(None);
+
+            parent.children = level_nodes;
+            parent.descendants = vec![node(Some(level))];
+            level_nodes = vec![node(Some(level)), parent, node(Some(level))];
+        }
+
+        let program = Compiler::new(UTF_8).compile(Ast {
+            root: level_nodes,
+            cumulative_node_count: 4 * DEPTH,
+        });
+
+        assert_eq!(program.entry_points, 0..3);
+
+        for level in 0..DEPTH {
+            let parent = &program.instructions[3 * level + 1].associated_branch;
+            let descendant = 4 * DEPTH - 1 - level;
+
+            assert_eq!(
+                parent.jumps,
+                (level + 1 < DEPTH).then(|| 3 * level + 3..3 * level + 6)
+            );
+            assert_eq!(parent.hereditary_jumps, Some(descendant..descendant + 1));
+
+            for addr in [3 * level, 3 * level + 2, descendant] {
+                let leaf = &program.instructions[addr].associated_branch;
+
+                assert_eq!((&leaf.jumps, &leaf.hereditary_jumps), (&None, &None));
+                assert_eq!(leaf.matched_payload.iter().collect::<Vec<_>>(), [&level]);
             }
         }
     }
