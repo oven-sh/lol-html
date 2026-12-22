@@ -8,6 +8,7 @@ use crate::base::{BytesCow, HasReplacementsError};
 use crate::html::LocalName;
 use encoding_rs::Encoding;
 use selectors::attr::{AttrSelectorOperator, ParsedCaseSensitivity};
+use std::{mem, vec};
 
 type BytesOwned = Box<[u8]>;
 
@@ -190,6 +191,50 @@ impl Compilable for Expr<OnAttributesExpr> {
     }
 }
 
+/// What `Compiler::compile_nodes` comes back to after the nodes below a node.
+enum Pending {
+    /// The rest of a set of siblings, and the address of the first of them.
+    Siblings(vec::IntoIter<AstNode>, usize),
+    /// The descendants of the node at this address, if it also has children.
+    /// They get their addresses after everything below the children.
+    Descendants(Vec<AstNode>, usize),
+}
+
+/// The first few entries are inline, so that an ordinary set of selectors
+/// allocates nothing.
+struct PendingStack {
+    inline: [Option<Pending>; 8],
+    len: usize,
+    rest: Vec<Pending>,
+}
+
+impl PendingStack {
+    fn new() -> Self {
+        Self {
+            inline: [const { None }; 8],
+            len: 0,
+            rest: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, pending: Pending) {
+        match self.inline.get_mut(self.len) {
+            Some(slot) => *slot = Some(pending),
+            None => self.rest.push(pending),
+        }
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> Option<Pending> {
+        self.len = self.len.checked_sub(1)?;
+
+        match self.inline.get_mut(self.len) {
+            Some(slot) => slot.take(),
+            None => self.rest.pop(),
+        }
+    }
+}
+
 pub(crate) struct Compiler {
     encoding: &'static Encoding,
     instructions: Box<[Instruction]>,
@@ -254,18 +299,18 @@ impl Compiler {
     }
 
     #[inline]
-    fn compile_descendants(
-        &mut self,
-        nodes: Vec<AstNode>,
-        enable_nth_of_type: &mut bool,
-    ) -> Option<AddressRange> {
+    fn reserve_descendants(&mut self, nodes: &[AstNode]) -> Option<AddressRange> {
         if nodes.is_empty() {
             None
         } else {
-            Some(self.compile_nodes(nodes, enable_nth_of_type))
+            Some(self.reserve(nodes))
         }
     }
 
+    /// Gives out addresses in the order of a recursive descent: for each node
+    /// its children, everything below them, then its descendants. What it
+    /// comes back to is in `pending` and not on the native stack, because a
+    /// selector such as `a b c ...` is a tree one node deep per combinator.
     fn compile_nodes(
         &mut self,
         nodes: Vec<AstNode>,
@@ -274,19 +319,88 @@ impl Compiler {
         // NOTE: we need sibling nodes to be in a contiguous region, so
         // we can reference them by range instead of vector of addresses.
         let addr_range = self.reserve(&nodes);
+        let mut nodes = nodes.into_iter();
+        let mut position = addr_range.start;
+        // Made on the first push: a set of selectors without combinators and
+        // a single chain never need it.
+        let mut pending: Option<PendingStack> = None;
 
-        for (node, position) in nodes.into_iter().zip(addr_range.clone()) {
-            let branch = ExecutionBranch {
-                matched_ids: node.match_ids,
-                jumps: self.compile_descendants(node.children, enable_nth_of_type),
-                hereditary_jumps: self.compile_descendants(node.descendants, enable_nth_of_type),
+        loop {
+            // Compile the siblings up to the first one that has nodes below it.
+            let below = loop {
+                let Some(node) = nodes.next() else {
+                    break None;
+                };
+                let AstNode {
+                    predicate,
+                    children,
+                    descendants,
+                    match_ids,
+                } = node;
+                let jumps = self.reserve_descendants(&children);
+                let hereditary_jumps = match jumps {
+                    Some(_) => None,
+                    None => self.reserve_descendants(&descendants),
+                };
+                let branch = ExecutionBranch {
+                    matched_ids: match_ids,
+                    jumps: jumps.clone(),
+                    hereditary_jumps: hereditary_jumps.clone(),
+                };
+                let compiled = self.compile_predicate(predicate, branch, enable_nth_of_type);
+
+                debug_assert!(self.instructions[position].local_name_exprs.is_empty());
+                debug_assert!(self.instructions[position].attribute_exprs.is_empty());
+                if let Some(inst) = self.instructions.get_mut(position) {
+                    *inst = compiled;
+                }
+                position += 1;
+
+                match (jumps, hereditary_jumps) {
+                    (Some(range), _) => break Some((children, range.start, descendants)),
+                    // No children: `children` is the empty set of deferred descendants.
+                    (None, Some(range)) => break Some((descendants, range.start, children)),
+                    (None, None) => {}
+                }
             };
-            let compiled = self.compile_predicate(node.predicate, branch, enable_nth_of_type);
 
-            debug_assert!(self.instructions[position].local_name_exprs.is_empty());
-            debug_assert!(self.instructions[position].attribute_exprs.is_empty());
-            if let Some(inst) = self.instructions.get_mut(position) {
-                *inst = compiled;
+            match below {
+                Some((below, start, descendants)) => {
+                    let rest = mem::replace(&mut nodes, below.into_iter());
+
+                    // A finished set is not kept, so a chain of any length
+                    // never grows the stack.
+                    if !rest.as_slice().is_empty() {
+                        pending
+                            .get_or_insert_with(PendingStack::new)
+                            .push(Pending::Siblings(rest, position));
+                    }
+
+                    if !descendants.is_empty() {
+                        pending
+                            .get_or_insert_with(PendingStack::new)
+                            .push(Pending::Descendants(descendants, position - 1));
+                    }
+
+                    position = start;
+                }
+                None => match pending.as_mut().and_then(PendingStack::pop) {
+                    Some(Pending::Siblings(rest, next)) => {
+                        nodes = rest;
+                        position = next;
+                    }
+                    Some(Pending::Descendants(descendants, parent)) => {
+                        let range = self.reserve(&descendants);
+
+                        if let Some(inst) = self.instructions.get_mut(parent) {
+                            inst.associated_branch.hereditary_jumps = Some(range.clone());
+                        }
+
+                        nodes = descendants.into_iter();
+                        position = range.start;
+                    }
+                    None => break,
+                },
             }
         }
 

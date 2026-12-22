@@ -1312,6 +1312,7 @@ mod compiler {
     use crate::selectors_vm::*;
     use crate::test_utils::ASCII_COMPATIBLE_ENCODINGS;
     use encoding_rs::UTF_8;
+    use std::ops::Range;
 
     macro_rules! assert_instr_res {
         ($res:expr, $should_match:expr, $selector:expr, $input:expr, $encoding:expr) => {{
@@ -1932,6 +1933,156 @@ mod compiler {
                     ("<span lang='en-GB'", false),
                 ],
             );
+        }
+    }
+
+    #[test]
+    fn deep_combinator_chain() {
+        // Native stack usage must not grow with the combinator count.
+        const DEPTH: usize = 100_000;
+
+        for (combinator, is_hereditary) in [(" ", true), (" > ", false)] {
+            let selector = vec!["p"; DEPTH].join(combinator);
+            let program = test_compile(&[&selector], UTF_8, 1);
+
+            assert_eq!(program.instructions.len(), DEPTH);
+
+            for (addr, instruction) in program.instructions.iter().enumerate() {
+                let branch = &instruction.associated_branch;
+                let next = (addr + 1 < DEPTH).then(|| addr + 1..addr + 2);
+                let expected = if is_hereditary {
+                    (None, next)
+                } else {
+                    (next, None)
+                };
+
+                assert_eq!(
+                    (branch.jumps.clone(), branch.hereditary_jumps.clone()),
+                    expected
+                );
+                assert_eq!(branch.matched_ids.iter().next().is_none(), addr + 1 < DEPTH);
+            }
+        }
+    }
+
+    #[test]
+    fn addresses_in_recursive_descent_order() {
+        // For each node: its children, everything below them, then its descendants.
+        type Layout = Vec<(Option<Range<usize>>, Option<Range<usize>>, Vec<MatchId>)>;
+
+        fn layout(selectors: &[&str], roots: usize) -> Layout {
+            test_compile(selectors, UTF_8, roots)
+                .instructions
+                .iter()
+                .map(|instruction| {
+                    let branch = &instruction.associated_branch;
+
+                    (
+                        branch.jumps.clone(),
+                        branch.hereditary_jumps.clone(),
+                        branch.matched_ids.iter().collect(),
+                    )
+                })
+                .collect()
+        }
+
+        // The descendants of the only root are the first thing to come back to.
+        assert_eq!(
+            layout(&["a > b", "a c"], 1),
+            [
+                (Some(1..2), Some(2..3), vec![]), // a
+                (None, None, vec![0]),            // a > b
+                (None, None, vec![1]),            // a c
+            ]
+        );
+
+        assert_eq!(
+            layout(
+                &[
+                    "a > b",
+                    "a c",
+                    "a > d > e",
+                    "a > d f",
+                    "g h",
+                    "g h > i",
+                    "j",
+                    "k > l",
+                ],
+                4
+            ),
+            [
+                (Some(4..6), Some(8..9), vec![]), // a
+                (None, Some(9..10), vec![]),      // g
+                (None, None, vec![6]),            // j
+                (Some(11..12), None, vec![]),     // k
+                (None, None, vec![0]),            // a > b
+                (Some(6..7), Some(7..8), vec![]), // a > d
+                (None, None, vec![2]),            // a > d > e
+                (None, None, vec![3]),            // a > d f
+                (None, None, vec![1]),            // a c
+                (Some(10..11), None, vec![4]),    // g h
+                (None, None, vec![5]),            // g h > i
+                (None, None, vec![7]),            // k > l
+            ]
+        );
+    }
+
+    #[test]
+    fn deep_tree_with_siblings_at_every_level() {
+        // Each level is a leaf, a node with children (the next level) and one
+        // descendant, and a leaf. The compiler comes back to every level
+        // twice, so it has far more to come back to than it keeps inline.
+        const DEPTH: MatchId = 20_000;
+
+        fn node(match_id: Option<MatchId>) -> AstNode {
+            AstNode {
+                predicate: Predicate {
+                    on_tag_name_exprs: vec![Expr {
+                        simple_expr: OnTagNameExpr::ExplicitAny,
+                        negation: false,
+                    }],
+                    ..Default::default()
+                },
+                children: vec![],
+                descendants: vec![],
+                match_ids: DenseHashSet::from(match_id),
+            }
+        }
+
+        let mut level_nodes = vec![];
+
+        for level in (0..DEPTH).rev() {
+            let mut parent = node(None);
+
+            parent.children = level_nodes;
+            parent.descendants = vec![node(Some(level))];
+            level_nodes = vec![node(Some(level)), parent, node(Some(level))];
+        }
+
+        let depth = DEPTH as usize;
+        let program = Compiler::new(UTF_8).compile(Ast {
+            root: level_nodes,
+            cumulative_node_count: 4 * depth,
+        });
+
+        assert_eq!(program.entry_points, 0..3);
+
+        for (level, id) in (0..DEPTH).enumerate() {
+            let parent = &program.instructions[3 * level + 1].associated_branch;
+            let descendant = 4 * depth - 1 - level;
+
+            assert_eq!(
+                parent.jumps,
+                (level + 1 < depth).then(|| 3 * level + 3..3 * level + 6)
+            );
+            assert_eq!(parent.hereditary_jumps, Some(descendant..descendant + 1));
+
+            for addr in [3 * level, 3 * level + 2, descendant] {
+                let leaf = &program.instructions[addr].associated_branch;
+
+                assert_eq!((&leaf.jumps, &leaf.hereditary_jumps), (&None, &None));
+                assert_eq!(leaf.matched_ids.iter().collect::<Vec<_>>(), [id]);
+            }
         }
     }
 
